@@ -89,6 +89,8 @@ namespace S7Packer.Source
 						{
 							FileData.Position = 0;
 							FileData.CopyTo(TemporaryFileData, Utility.ONE_MIB);
+							FileData.Dispose();
+							FileData = null;
 						}
 					}
 				}
