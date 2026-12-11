@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace S7Packer.Source
 {
@@ -99,9 +100,9 @@ namespace S7Packer.Source
 			}
 		}
 
-		public static void HandleTEAFile(byte[] Data, uint FileNameLength, uint BlockSize, uint Delta, int LoopCount, bool Encryption)
+		public static void HandleTEAFile(byte[] Data, uint FileNameLength, uint BlockSize, uint Delta, int LoopCount, bool Encryption, bool ParallelizeBlocks = true)
 		{
-			ReadOnlySpan<uint> Keys =
+			uint[] Keys =
             [
                 892421091u  ^ FileNameLength,
                 3702197895u ^ FileNameLength,
@@ -109,8 +110,10 @@ namespace S7Packer.Source
 				189782668u  ^ FileNameLength
 			];
 
-			for (uint Offset = 0; Offset < Data.Length; Offset += BlockSize)
+			int BlockCount = (int)((Data.Length + BlockSize - 1) / BlockSize);
+			void ProcessBlock(int BlockIndex)
 			{
+				int Offset = checked((int)(BlockIndex * BlockSize));
 				long Remaining = Data.Length - Offset;
 				long CopyLength = Math.Min(BlockSize, Remaining);
 				bool FullBlock = CopyLength == BlockSize;
@@ -118,7 +121,7 @@ namespace S7Packer.Source
 
 				if (FullBlock)
 				{
-					Span<byte> Block = Data.AsSpan((int)Offset, (int)CopyLength);
+					Span<byte> Block = Data.AsSpan(Offset, (int)CopyLength);
 					if (Encryption)
 					{
 						Encrypt(Block, Keys, Delta, LoopCount);
@@ -130,8 +133,8 @@ namespace S7Packer.Source
 				}
 				else
 				{
-					byte[] Buffer = new byte[Padding];
-					Array.Copy(Data, Offset, Buffer, 0, CopyLength);
+					byte[] Buffer = new byte[checked((int)Padding)];
+					Array.Copy(Data, Offset, Buffer, 0, (int)CopyLength);
 					if (Encryption)
 					{
 						Encrypt(Buffer.AsSpan(), Keys, Delta, LoopCount);
@@ -140,7 +143,19 @@ namespace S7Packer.Source
 					{
 						Decrypt(Buffer.AsSpan(), Keys, Delta, LoopCount);
 					}
-					Array.Copy(Buffer, 0, Data, Offset, CopyLength);
+					Array.Copy(Buffer, 0, Data, Offset, (int)CopyLength);
+				}
+			}
+
+			if (ParallelizeBlocks && BlockCount > 1)
+			{
+				Parallel.For(0, BlockCount, ProcessBlock);
+			}
+			else
+			{
+				for (int i = 0; i < BlockCount; i++)
+				{
+					ProcessBlock(i);
 				}
 			}
 		}

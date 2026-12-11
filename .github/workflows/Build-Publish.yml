@@ -34,10 +34,10 @@ jobs:
           dotnet-version: '11.0.x'
 
       - name: Restore dependencies
-        run: dotnet restore -p:UseNet11=true
+        run: dotnet restore
 
       - name: Clean
-        run: dotnet clean -p:UseNet11=true
+        run: dotnet clean
 
       - name: Publish
         shell: bash
@@ -45,7 +45,6 @@ jobs:
           dotnet publish S7Packer.csproj \
             -c Release \
             -r ${{matrix.runtime}} \
-            -p:UseNet11=true \
             -p:SelfContained=true \
             -p:PublishSingleFile=true \
             -p:StripSymbols=true \

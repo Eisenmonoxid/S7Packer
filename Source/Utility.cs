@@ -4,12 +4,13 @@ using System.IO;
 using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace S7Packer.Source
 {
 	public static class Utility
 	{
-		private const int ONE_MIB = 1048576;
+		public const int ONE_MIB = 1048576;
 		public static readonly byte[] EMPTY_GZIP_STREAM = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 
 			0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 			
@@ -35,20 +36,6 @@ namespace S7Packer.Source
 				CRC.Append(Buffer.AsSpan(0, BytesRead));
 				Output.Write(Buffer, 0, BytesRead);
 			}
-		}
-
-		public static List<string> GetFiles(string Input)
-		{
-			List<string> Files = [.. Directory.GetFiles(Input)];
-			string[] Directories = Directory.GetDirectories(Input);
-			for (int i = 0; i < Directories.Length; i++)
-			{
-				string Element = Directories[i];
-				Files.Add(Element);
-				Files.AddRange(GetFiles(Element));
-			}
-
-			return Files;
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -87,6 +74,21 @@ namespace S7Packer.Source
 		{
 			string Text = FullPath.Replace(BasePath, string.Empty).Replace('/', '\\').Replace("\\\\", "\\").TrimStart('\\');
 			return Text.Length == 0 ? "." : Text;
+		}
+
+		public static void ReadArchiveData(SafeFileHandle Handle, Span<byte> Buffer, long Offset)
+		{
+			while (!Buffer.IsEmpty)
+			{
+				int BytesRead = RandomAccess.Read(Handle, Buffer, Offset);
+				if (BytesRead == 0)
+				{
+					throw new EndOfStreamException("Unexpected end of archive data.");
+				}
+
+				Offset += BytesRead;
+				Buffer = Buffer[BytesRead..];
+			}
 		}
 	}
 }

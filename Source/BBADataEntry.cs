@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -35,6 +36,11 @@ namespace S7Packer.Source
 
 	internal class BBADataEntry
 	{
+		public static readonly Dictionary<BBAArchiveDataEntryType, List<string>> FileTypeExtensions = new()
+		{
+			{BBAArchiveDataEntryType.TEA, 	[".mp3"]},
+			{BBAArchiveDataEntryType.None, 	[".bik"]}
+		};
 		private static readonly DateTime BBA_EPOCH = new(1600, 1, 1);
 		private BBADataEntryDefinition Definition;
 		public ref BBADataEntryDefinition GetDefinition() => ref Definition;

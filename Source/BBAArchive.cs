@@ -4,12 +4,14 @@ using System.IO;
 using System.IO.Compression;
 using System.IO.Hashing;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace S7Packer.Source
 {
 	internal class BBAArchiveFile
     {
-		private const int ONE_MIB = 1048576;
 		private const uint PROD_HEAD_DELTA = 1231853475;
 		private const int PROD_HEAD_LOOP = 7;
 		private const uint PROD_FILE_DELTA = 1532281822;
@@ -19,84 +21,66 @@ namespace S7Packer.Source
 		private const uint DEMO_FILE_DELTA = 1532019678;
 		private const int DEMO_FILE_LOOP = 9;
 		// ------------------------------------------------------------ \\
-		private readonly string ArchiveOutputDirectoryPath;
-		private readonly string InputFolderPath;
-		private readonly FileStream ArchiveFileStream;
-		private readonly BinaryReader GlobalArchiveReader;
-		private readonly BBAFileHashTable GlobalHashTable;
-		private readonly List<BBADataEntry> GlobalFileData;
-		private readonly BBADirectory GlobalDirectory;
-		private readonly BBAHeader GlobalHeader;
-		private readonly BBADirectoryHeader GlobalDirectoryHeader;
 		private readonly bool IS_PRODUCT;
+		private readonly bool USE_CONCURRENT_PROCESSING;
+		private readonly bool DISCARD_EXTRACTED_FILES;
+		// ------------------------------------------------------------ \\
+		private readonly string ArchiveOutputDirectoryPath;
+		private readonly FileStream ArchiveFileStream;
+		private readonly string ArchiveFileName;
+		private readonly SafeFileHandle ArchiveFileHandle;
+		private readonly List<BBADataEntry> GlobalFileData;
 		private readonly CompressionLevel GlobalLevel;
-		private readonly Dictionary<BBAArchiveDataEntryType, List<string>> FileTypeExtensions = new()
-		{
-			{BBAArchiveDataEntryType.TEA, 	[".mp3"]},
-			{BBAArchiveDataEntryType.None, 	[".bik"]}
-		};
 
-		public BBAArchiveFile(FileStream Archive, bool IsProductVersion)
+		public BBAArchiveFile(FileStream Archive, bool IsProductVersion, bool UseConcurrentProcessing = true, bool DiscardExtractedFiles = false)
 		{
 			ArchiveFileStream = Archive;
+			ArchiveFileName = Archive.Name;
+			ArchiveFileHandle = Archive.SafeFileHandle;
 			IS_PRODUCT = IsProductVersion;
+			USE_CONCURRENT_PROCESSING = UseConcurrentProcessing;
+			DISCARD_EXTRACTED_FILES = DiscardExtractedFiles;
 
-			FileInfo Info = new(ArchiveFileStream.Name);
+			FileInfo Info = new(ArchiveFileName);
 			ArchiveOutputDirectoryPath = Path.Combine(Info.DirectoryName, Path.GetFileNameWithoutExtension(Info.Name) + "_Extracted");
 
-			GlobalArchiveReader = new(ArchiveFileStream);
+			using BinaryReader Reader = new(ArchiveFileStream, Encoding.UTF8, true);
 			ArchiveFileStream.Seek(0, SeekOrigin.Begin);
 			
-			GlobalHeader = new(GlobalArchiveReader.ReadBytes((int)BBAHeader.Size));
-			GlobalDirectoryHeader = ParseBBADirectoryHeader(GlobalArchiveReader);
-			(GlobalDirectory, ReadOnlySpan<byte> Data) = ParseBBADirectoryAndFileDictionary(GlobalArchiveReader);
-			GlobalFileData = ParseBBADataEntries(Data[(int)(GlobalDirectory.GetDefinition().OffsetFileEntries + 4)..], GlobalDirectory.GetDefinition().NumberOfFiles);
-			GlobalHashTable = ParseHashTable(Data[(int)GlobalDirectory.GetDefinition().OffsetFileHashtable..]);
-			// GlobalHashTable.LinkHashTableEntriesToDataEntries(GlobalFileData);
+			BBAHeader Header = new(Reader.ReadBytes((int)BBAHeader.Size));
+			BBADirectoryHeader DirectoryHeader = ParseBBADirectoryHeader(Reader, Header);
+			(BBADirectory Directory, ReadOnlySpan<byte> Data) = ParseBBADirectoryAndFileDictionary(Reader, DirectoryHeader);
+			BBADirectoryDefinition DirectoryDefinition = Directory.GetDefinition();
+			GlobalFileData = ParseBBADataEntries(Data[(int)(DirectoryDefinition.OffsetFileEntries + 4)..], DirectoryDefinition.NumberOfFiles);
+			BBAFileHashTable HashTable = ParseHashTable(Data[(int)DirectoryDefinition.OffsetFileHashtable..]);
 
-			Console.WriteLine("\n[INFO] Loaded BBA archive with " + GlobalFileData.Count + " files and " + GlobalHashTable.TotalSize + " HashTable entries.");
+			Console.WriteLine("\n[INFO] Loaded BBA archive with " + GlobalFileData.Count + " files and " + HashTable.TotalSize + " HashTable entries.");
 		}
 
-		public BBAArchiveFile(string FolderPath, string OutputArchiveFilePath, bool IsProductVersion, CompressionLevel? Level)
+		public BBAArchiveFile(string OutputArchiveFilePath, bool IsProductVersion, CompressionLevel? Level, bool UseConcurrentProcessing = true)
 		{
-			InputFolderPath = FolderPath;
 			IS_PRODUCT = IsProductVersion;
+			USE_CONCURRENT_PROCESSING = UseConcurrentProcessing;
+			ArchiveFileName = OutputArchiveFilePath;
 			GlobalLevel = Level ?? CompressionLevel.SmallestSize;
 
-			try
-			{
-				ArchiveFileStream = File.OpenWrite(OutputArchiveFilePath);
-			}
-			catch
-			{
-				throw;
-			}
+			ArchiveFileStream = File.OpenWrite(OutputArchiveFilePath);
 		}
 
-		public void CreateArchiveFileByFolder()
+		public void CreateArchiveFileByFolder(string InputFolderPath)
 		{
 			if (!ArchiveFileStream.CanWrite)
 			{
-				Console.WriteLine("[ERROR] Could write to archive file: " + ArchiveFileStream.Name);
+				Console.WriteLine("[ERROR] Could write to archive file: " + ArchiveFileName);
 				return;
 			}
 
-			ChunkedDataStream TemporaryFileData = new();
-			List<BBADataEntry> PackedFiles = [];
-			
-			List<string> ElementsToPack = Utility.GetFiles(InputFolderPath);
-			ElementsToPack.Insert(0, InputFolderPath);
+			uint Delta = IS_PRODUCT ? PROD_FILE_DELTA : DEMO_FILE_DELTA;
+			int LoopCount = IS_PRODUCT ? PROD_FILE_LOOP : DEMO_FILE_LOOP;
 
-            foreach (string Element in ElementsToPack)
-			{
-				var Entry = CreateDataEntry(InputFolderPath, Element, TemporaryFileData);
-				if (Entry == null)
-				{
-					continue;
-				}
-				
-				PackedFiles.Add(Entry);
-            }
+			DataEntryCreator Creator = new(Delta, LoopCount, IS_PRODUCT, GlobalLevel);
+			(List<BBADataEntry> PackedFiles, ChunkedDataStream TemporaryFileData) =
+				Creator.GatherFileDataEntries(InputFolderPath, USE_CONCURRENT_PROCESSING);
 
 			WriteFullBBAArchiveFile(PackedFiles, TemporaryFileData);
 		}
@@ -106,13 +90,41 @@ namespace S7Packer.Source
 			uint Delta = IS_PRODUCT ? PROD_FILE_DELTA : DEMO_FILE_DELTA;
             int LoopCount = IS_PRODUCT ? PROD_FILE_LOOP : DEMO_FILE_LOOP;
 
-			bool Result = true;
-			foreach (var Element in GlobalFileData)
+			List<BBADataEntry> FilesToExtract = [];
+			foreach (BBADataEntry Element in GlobalFileData)
 			{
 				if (Element.FileName != ".")
 				{
-					Result &= ExtractFileFromArchive(Element, Delta, LoopCount);
+					FilesToExtract.Add(Element);
 				}
+			}
+
+			int MaxDegreeOfParallelism = USE_CONCURRENT_PROCESSING ? Math.Max(1, Environment.ProcessorCount) : 1;
+			bool[] ExtractionResults = new bool[FilesToExtract.Count];
+			void ExtractElement(int Index)
+			{
+				ExtractionResults[Index] = ExtractFileFromArchive(FilesToExtract[Index], Delta, LoopCount);
+			}
+
+			if (USE_CONCURRENT_PROCESSING && FilesToExtract.Count > 1)
+			{
+				Parallel.For(0, FilesToExtract.Count, new ParallelOptions
+				{
+					MaxDegreeOfParallelism = MaxDegreeOfParallelism
+				}, ExtractElement);
+			}
+			else
+			{
+				for (int i = 0; i < FilesToExtract.Count; i++)
+				{
+					ExtractElement(i);
+				}
+			}
+
+			bool Result = true;
+			foreach (bool ExtractionResult in ExtractionResults)
+			{
+				Result &= ExtractionResult;
 			}
 
 			Console.WriteLine("\n[INFO] All files extracted to: " + ArchiveOutputDirectoryPath);
@@ -122,25 +134,39 @@ namespace S7Packer.Source
 		private bool ExtractFileFromArchive(BBADataEntry CurrentFile, uint Delta, int LoopCount)
 		{
 			ref BBADataEntryDefinition Definition = ref CurrentFile.GetDefinition();
-			GlobalArchiveReader.BaseStream.Position = Definition.FileOffset;
 
 			string OutputPath = Path.Combine(ArchiveOutputDirectoryPath, CurrentFile.FileName).Replace('\\', Path.DirectorySeparatorChar);
-			string OutputDirectory = Path.GetDirectoryName(OutputPath);
+			if (Definition.FileType == (uint)BBAArchiveDataEntryType.Directory)
+			{
+				if (!DISCARD_EXTRACTED_FILES)
+				{
+					Directory.CreateDirectory(OutputPath);
+				}
 
-			if (!Directory.Exists(OutputDirectory))
+				return true;
+			}
+
+			string OutputDirectory = Path.GetDirectoryName(OutputPath);
+			if (!DISCARD_EXTRACTED_FILES)
 			{
 				Directory.CreateDirectory(OutputDirectory);
 			}
 
-			if (!Path.HasExtension(OutputPath))
+			long StoredSize = Definition.FileType == (uint)BBAArchiveDataEntryType.TEA
+				? ((long)Definition.CompressedFileSize + 3) & ~3L
+				: Definition.CompressedFileSize;
+			if (Definition.FileType == (uint)BBAArchiveDataEntryType.TEA)
 			{
-				return true;
+				Console.WriteLine("[TEA] Name: " + CurrentFile.FileName);
+				return ExtractTEAFile(CurrentFile, OutputPath, StoredSize, Delta, LoopCount);
 			}
 
-            FileStream WriteStream;
+			Stream WriteStream;
             try
 			{
-				WriteStream = File.OpenWrite(OutputPath);
+				WriteStream = DISCARD_EXTRACTED_FILES
+					? Stream.Null
+					: new FileStream(OutputPath, FileMode.Create, FileAccess.Write, FileShare.None);
 			}
 			catch (Exception ex)
 			{
@@ -148,58 +174,123 @@ namespace S7Packer.Source
 				return false;
 			}
 
-            using BinaryWriter Writer = new(WriteStream);
-            uint StoredSize = Definition.FileType == (uint)BBAArchiveDataEntryType.TEA
-                ? (Definition.CompressedFileSize + 3) & ~3u : Definition.CompressedFileSize;
-            byte[] Source = GlobalArchiveReader.ReadBytes((int)StoredSize);
-
-            switch (Definition.FileType)
-            {
-				case (uint)BBAArchiveDataEntryType.Compressed:
-				{
-					Console.WriteLine("[GZIP] Name: " + CurrentFile.FileName);
-					for (int Offset = 0; Offset < Source.Length; Offset += ONE_MIB)
-					{
-						int ChunkSize = Math.Min(ONE_MIB, Source.Length - Offset);
-						Span<byte> Chunk = Source.AsSpan(Offset, ChunkSize);
-						Crypt.DecryptCompressedChunk(Chunk, Definition.FileNameLength, IS_PRODUCT);
-					}
-
-					using MemoryStream Memory = new(Source);
-					using GZipStream GZip = new(Memory, CompressionMode.Decompress);
-					GZip.CopyTo(Writer.BaseStream);
-					break;
-				}
-                case (uint)BBAArchiveDataEntryType.TEA:
-				{
-					Console.WriteLine("[TEA] Name: " + CurrentFile.FileName);
-                    Crypt.HandleTEAFile(Source, Definition.FileNameLength, Definition.BlockSize, Delta, LoopCount, false);
-                    Writer.Write(Source, 0, (int)Definition.DecompressedFileSize);
-                    break;
-				}
-                default:
-				{
-					Console.WriteLine("[DEFAULT] Name: " + CurrentFile.FileName);
-                    Writer.Write(Source);
-                    break;
-				}
-            }
-
-			Writer.Dispose();
-
-			new FileInfo(OutputPath)
+			using ArchiveRangeStream Source = new(ArchiveFileHandle, Definition.FileOffset, StoredSize);
+			using (WriteStream)
 			{
-				LastWriteTime = Definition.TimeStamp == 0
-					? DateTime.Now
-					: BBADataEntry.GetDateTimeFromTimeStamp(Definition.TimeStamp)
-			};
+				switch (Definition.FileType)
+				{
+					case (uint)BBAArchiveDataEntryType.Compressed:
+					{
+						Console.WriteLine("[GZIP] Name: " + CurrentFile.FileName);
+						using CompressedChunkDecryptingStream DecryptedSource = new(
+							Source,
+							Definition.FileNameLength,
+							IS_PRODUCT);
+						using GZipStream GZip = new(DecryptedSource, CompressionMode.Decompress);
+						GZip.CopyTo(WriteStream);
+						break;
+					}
+					default:
+					{
+						Console.WriteLine("[DEFAULT] Name: " + CurrentFile.FileName);
+						Source.CopyTo(WriteStream);
+						break;
+					}
+				}
+			}
+
+			if (!DISCARD_EXTRACTED_FILES)
+			{
+				SetOutputTimestamp(OutputPath, Definition.TimeStamp);
+			}
 
 			return true;
-        }
+		}
 
-		private List<BBADataEntry> ParseBBADataEntries(ReadOnlySpan<byte> Data, UInt32 AmountOfFiles)
+		private bool ExtractTEAFile(BBADataEntry CurrentFile, string OutputPath, long StoredSize, uint Delta, int LoopCount)
 		{
-			List<BBADataEntry> Result = new((int)AmountOfFiles);
+			ref BBADataEntryDefinition Definition = ref CurrentFile.GetDefinition();
+			uint FileOffset = Definition.FileOffset;
+			uint FileNameLength = Definition.FileNameLength;
+			uint BlockSize = Definition.BlockSize;
+			long DecompressedSize = Definition.DecompressedFileSize;
+			if (BlockSize == 0)
+			{
+				throw new InvalidDataException("TEA archive entry has a zero block size: " + CurrentFile.FileName);
+			}
+
+			int BlockCount = checked((int)((StoredSize + BlockSize - 1) / BlockSize));
+			FileStream Output = null;
+			try
+			{
+				if (!DISCARD_EXTRACTED_FILES)
+				{
+					Output = new FileStream(OutputPath, FileMode.Create, FileAccess.Write, FileShare.None);
+					Output.SetLength(Definition.DecompressedFileSize);
+				}
+			}
+			catch (Exception ex)
+			{
+				Output?.Dispose();
+				Console.WriteLine("[ERROR] Could not open file for writing: " + OutputPath + "\n" + ex.Message);
+				return false;
+			}
+
+			void DecryptBlock(int Index)
+			{
+				long BlockOffset = Index * BlockSize;
+				int BlockLength = (int)Math.Min(BlockSize, StoredSize - BlockOffset);
+				byte[] Block = new byte[BlockLength];
+				Utility.ReadArchiveData(ArchiveFileHandle, Block.AsSpan(), FileOffset + BlockOffset);
+				Crypt.HandleTEAFile(Block, FileNameLength, BlockSize, Delta, LoopCount, false, false);
+
+				int BytesToWrite = (int)Math.Min(BlockLength, Math.Max(0, DecompressedSize - BlockOffset));
+				if (Output != null && BytesToWrite > 0)
+				{
+					RandomAccess.Write(Output.SafeFileHandle, Block.AsSpan(0, BytesToWrite), BlockOffset);
+				}
+			}
+
+			try
+			{
+				if (USE_CONCURRENT_PROCESSING && BlockCount > 1)
+				{
+					Parallel.For(0, BlockCount, DecryptBlock);
+				}
+				else
+				{
+					for (int i = 0; i < BlockCount; i++)
+					{
+						DecryptBlock(i);
+					}
+				}
+			}
+			finally
+			{
+				Output?.Dispose();
+			}
+
+			if (!DISCARD_EXTRACTED_FILES)
+			{
+				SetOutputTimestamp(OutputPath, Definition.TimeStamp);
+			}
+
+			return true;
+		}
+
+		private static void SetOutputTimestamp(string OutputPath, ulong TimeStamp)
+		{
+			new FileInfo(OutputPath)
+			{
+				LastWriteTime = TimeStamp == 0
+					? DateTime.Now
+					: BBADataEntry.GetDateTimeFromTimeStamp(TimeStamp)
+			};
+		}
+
+		private static List<BBADataEntry> ParseBBADataEntries(ReadOnlySpan<byte> Data, UInt32 AmountOfFiles)
+		{
+			List<BBADataEntry> Result = [with((int)AmountOfFiles)];
 
 			int DataIndex = 0;
 			for (uint i = 0; i < AmountOfFiles; i++)
@@ -212,24 +303,25 @@ namespace S7Packer.Source
 			return Result;
 		}
 
-		private (BBADirectory, byte[]) ParseBBADirectoryAndFileDictionary(BinaryReader Reader)
+		private (BBADirectory, byte[]) ParseBBADirectoryAndFileDictionary(BinaryReader Reader, BBADirectoryHeader DirectoryHeader)
 		{
             uint Delta = IS_PRODUCT ? PROD_FILE_DELTA : DEMO_FILE_DELTA;
             int LoopCount = IS_PRODUCT ? PROD_FILE_LOOP : DEMO_FILE_LOOP;
 
-            Reader.BaseStream.Position = (int)GlobalDirectoryHeader.GetDefinition().OffsetLow;
-            byte[] Bytes = Reader.ReadBytes((int)GlobalDirectoryHeader.GetDefinition().Length);
+			BBADirectoryHeaderDefinition HeaderDefinition = DirectoryHeader.GetDefinition();
+            Reader.BaseStream.Position = HeaderDefinition.OffsetLow;
+            byte[] Bytes = Reader.ReadBytes((int)HeaderDefinition.Length);
             Crypt.Decrypt(Bytes, BBADirectory.Keys, Delta, LoopCount);
 
 			return (new BBADirectory(Bytes), Bytes);
 		}
 
-        private BBADirectoryHeader ParseBBADirectoryHeader(BinaryReader Reader)
+        private BBADirectoryHeader ParseBBADirectoryHeader(BinaryReader Reader, BBAHeader Header)
         {
 			uint Delta = IS_PRODUCT ? PROD_HEAD_DELTA : DEMO_HEAD_DELTA;
             int LoopCount = IS_PRODUCT ? PROD_HEAD_LOOP : DEMO_HEAD_LOOP;
 
-			byte[] Bytes = Reader.ReadBytes((int)GlobalHeader.GetDefinition().Size);
+			byte[] Bytes = Reader.ReadBytes((int)Header.GetDefinition().Size);
 			Crypt.Decrypt(Bytes, BBADirectoryHeader.Keys, Delta, LoopCount);
 
 			return new BBADirectoryHeader(Bytes);
@@ -243,158 +335,9 @@ namespace S7Packer.Source
 			return HashTable.ParseHashTableFromHeader(Data[Offset..]);
 		}
 
-		private BBAArchiveDataEntryType GetOriginalFileTypeByName(string FileName)
-		{
-			if (string.IsNullOrEmpty(FileName))
-			{
-				return BBAArchiveDataEntryType.None;
-			}
-
-			string Extension = Path.GetExtension(FileName).ToLowerInvariant();
-			foreach (var Element in FileTypeExtensions)
-			{
-				for (int i = 0; i < Element.Value.Count; i++)
-				{
-					if (string.Equals(Element.Value[i], Extension, StringComparison.Ordinal))
-					{
-						return Element.Key;
-					}
-				}
-			}
-
-			return BBAArchiveDataEntryType.Compressed;
-		}
-
-		private BBADataEntry AddRawFileData(string BasePath, string FullPath, ChunkedDataStream TemporaryFileData)
-		{
-			BBADataEntry Entry = SetupBasicDataEntry(BasePath, FullPath, BBAArchiveDataEntryType.None);
-			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
-
-			using FileStream Input = Utility.OpenInputFile(FullPath);
-			if (Input == null)
-			{
-				return null;
-			}
-
-            Crc32 CRC = new();
-            long Position = TemporaryFileData.Position;
-			byte[] Buffer = new byte[Math.Min(ONE_MIB, Input.Length - Input.Position)];
-
-			int BytesRead;
-			while ((BytesRead = Input.Read(Buffer, 0, Buffer.Length)) > 0)
-			{
-				CRC.Append(Buffer.AsSpan(0, BytesRead));
-                TemporaryFileData.Write(Buffer, 0, BytesRead);
-            }
-
-			uint Length = (uint)(TemporaryFileData.Position - Position);
-			Definition.DecompressedFileSize = Length;
-            Definition.CompressedFileSize = Length;
-
-			uint CRC32 = CRC.GetCurrentHashAsUInt32();
-			Definition.DecompressedCRC32 = CRC32;
-			Definition.CompressedCRC32 = CRC32;
-
-            return Entry;
-        }
-
-		private BBADataEntry AddGZIPCompressedData(string BasePath, string FullPath, ChunkedDataStream TemporaryFileData)
-		{
-			BBADataEntry Entry = SetupBasicDataEntry(BasePath, FullPath, BBAArchiveDataEntryType.Compressed);
-			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
-
-			using FileStream Input = Utility.OpenInputFile(FullPath);
-			if (Input == null)
-			{
-				return null;
-			}
-
-			using MemoryStream CompressedBuffer = new();
-			Crc32 DecompressedCRC = new();
-			Crc32 CompressedCRC = new();
-
-			using (GZipStream GZIP = new(CompressedBuffer, GlobalLevel, true))
-			{
-				Utility.CopyToWithCRC(Input, GZIP, DecompressedCRC);
-			}
-
-			if (CompressedBuffer.Length == 0)
-			{
-				CompressedBuffer.Write(Utility.EMPTY_GZIP_STREAM);
-			}
-
-			Span<byte> CompressedData = CompressedBuffer.GetBuffer().AsSpan(0, (int)CompressedBuffer.Length);
-			for (int Offset = 0; Offset < CompressedData.Length; Offset += ONE_MIB)
-			{
-				Span<byte> Block = CompressedData.Slice(Offset, Math.Min(ONE_MIB, CompressedData.Length - Offset));
-				Crypt.EncryptCompressedChunk(Block, Definition.FileNameLength, IS_PRODUCT);
-
-				CompressedCRC.Append(Block);
-				TemporaryFileData.Write(Block);
-			}
-
-			Definition.CompressedFileSize = (uint)CompressedData.Length;
-			Definition.DecompressedCRC32 = DecompressedCRC.GetCurrentHashAsUInt32();
-			Definition.CompressedCRC32 = CompressedCRC.GetCurrentHashAsUInt32();
-
-			return Entry;
-		}
-
-		private BBADataEntry AddTEAEncryptedData(string BasePath, string FullPath, ChunkedDataStream TemporaryFileData)
-		{
-			BBADataEntry Entry = SetupBasicDataEntry(BasePath, FullPath, BBAArchiveDataEntryType.TEA);
-			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
-
-			using FileStream Input = Utility.OpenInputFile(FullPath);
-			if (Input == null)
-			{
-				return null;
-			}
-
-			uint Delta = IS_PRODUCT ? PROD_FILE_DELTA : DEMO_FILE_DELTA;
-			int LoopCount = IS_PRODUCT ? PROD_FILE_LOOP : DEMO_FILE_LOOP;
-
-			Crc32 DecompressedCRC = new();
-			Crc32 CompressedCRC = new();
-
-			byte[] Buffer = new byte[ONE_MIB];
-			long TotalLength = 0;
-			int BytesRead;
-			while ((BytesRead = Input.ReadAtLeast(Buffer, Buffer.Length, throwOnEndOfStream: false)) > 0)
-			{
-				DecompressedCRC.Append(Buffer.AsSpan(0, BytesRead));
-				TotalLength += BytesRead;
-
-				byte[] EncryptedBlock = Buffer;
-				if (BytesRead < Buffer.Length)
-				{
-					int PaddedLength = Math.Max(Crypt.MIN_TEA_BLOCK_SIZE, (BytesRead + 3) & ~3);
-					EncryptedBlock = new byte[PaddedLength];
-					Buffer.AsSpan(0, BytesRead).CopyTo(EncryptedBlock);
-				}
-
-				Crypt.HandleTEAFile(EncryptedBlock, Definition.FileNameLength, ONE_MIB, Delta, LoopCount, true);
-				CompressedCRC.Append(EncryptedBlock);
-				TemporaryFileData.Write(EncryptedBlock);
-				Definition.CompressedFileSize += (uint)EncryptedBlock.Length;
-
-				if (BytesRead < Buffer.Length)
-				{
-					break;
-				}
-			}
-
-			Definition.DecompressedFileSize = (uint)TotalLength;
-			Definition.DecompressedCRC32 = DecompressedCRC.GetCurrentHashAsUInt32();
-			Definition.CompressedCRC32 = CompressedCRC.GetCurrentHashAsUInt32();
-
-			return Entry;
-		}
-
 		private byte[] BuildBBADirectory(List<BBADataEntry> Files, byte[] FileDictionary)
 		{
-			MemoryStream Directory = new();
-			Directory.Seek(0, SeekOrigin.Begin);
+			using MemoryStream Directory = new();
 
 			BBADirectory RawDirectory = new((uint)FileDictionary.Length + BBADirectory.Size, (uint)Files.Count);
 			Directory.Write(RawDirectory.Serialize());
@@ -414,12 +357,11 @@ namespace S7Packer.Source
 
 		private static byte[] BuildFileDictionary(List<BBADataEntry> Files)
 		{
-			MemoryStream FileDictionary = new();
-			FileDictionary.Seek(0, SeekOrigin.Begin);
+			using MemoryStream FileDictionary = new();
 
-			Dictionary<string, uint> EntryOffsets = new(StringComparer.Ordinal);
-			Dictionary<string, int> EntryIndices = new(StringComparer.Ordinal);
-			Dictionary<string, List<int>> Children = new(StringComparer.Ordinal);
+			Dictionary<string, uint> EntryOffsets = [with(StringComparer.Ordinal)];
+			Dictionary<string, int> EntryIndices = [with(StringComparer.Ordinal)];
+			Dictionary<string, List<int>> Children = [with(StringComparer.Ordinal)];
 
 			uint TotalSize = 0;
 			for (int i = 0; i < Files.Count; i++)
@@ -496,10 +438,8 @@ namespace S7Packer.Source
 
 		private void WriteFullBBAArchiveFile(List<BBADataEntry> Files, ChunkedDataStream TemporaryFileData)
 		{
-			BinaryWriter Writer = new(ArchiveFileStream);
-
 			BBAHeader Header = new();
-			Writer.Write(Header.Serialize());
+			ArchiveFileStream.Write(Header.Serialize());
 
 			byte[] FileDictionary = BuildFileDictionary(Files);
 			byte[] Data = BuildBBADirectory(Files, FileDictionary);
@@ -509,84 +449,14 @@ namespace S7Packer.Source
 
 			BBADirectoryHeader DirectoryHeader = new(Header, (uint)TemporaryFileData.Length, (uint)Data.Length, CRC.GetCurrentHashAsUInt32());
 			byte[] DirectoryHeaderData = DirectoryHeader.Encrypt(IS_PRODUCT ? PROD_HEAD_DELTA : DEMO_HEAD_DELTA, IS_PRODUCT ? PROD_HEAD_LOOP : DEMO_HEAD_LOOP);
-            Writer.Write(DirectoryHeaderData);
+			ArchiveFileStream.Write(DirectoryHeaderData);
 
-			TemporaryFileData.CopyToAllDataAndDispose(Writer.BaseStream);
+			TemporaryFileData.CopyToAllDataAndDispose(ArchiveFileStream);
 
-            Writer.Write(Data);
+			ArchiveFileStream.Write(Data);
 
 			ArchiveFileStream.SetLength(ArchiveFileStream.Position);
 			ArchiveFileStream.Dispose();
         }
-
-		private BBADataEntry CreateDataEntry(string BasePath, string FilePath, ChunkedDataStream TemporaryDataStream)
-		{
-			BBADataEntry Entry;
-			if (File.Exists(FilePath))
-			{
-				BBAArchiveDataEntryType OriginalType = GetOriginalFileTypeByName(Utility.SanitizePath(BasePath, FilePath));
-				if (OriginalType == BBAArchiveDataEntryType.Compressed)
-				{
-					Entry = AddGZIPCompressedData(BasePath, FilePath, TemporaryDataStream);
-				}
-				else if (OriginalType == BBAArchiveDataEntryType.TEA)
-				{
-					Entry = AddTEAEncryptedData(BasePath, FilePath, TemporaryDataStream);
-				}
-				else
-				{
-					Entry = AddRawFileData(BasePath, FilePath, TemporaryDataStream);
-				}
-			}
-			else
-			{
-				Entry = AddDirectoryData(BasePath, FilePath);
-			}
-
-			return Entry;
-		}
-
-		private static BBADataEntry SetupBasicDataEntry(string BasePath, string FilePath, BBAArchiveDataEntryType FileType)
-		{
-			BBADataEntry Entry = new();
-			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
-			string Name = Utility.SanitizePath(BasePath, FilePath);
-
-			Entry.FileName = Name;
-			Definition.FileNameLength = (uint)Name.Length;
-			Definition.FileNameOffset = (uint)Name.LastIndexOf('\\') + 1;
-			Definition.FileType = (uint)FileType;
-			Definition.TimeStamp = Utility.GetLastWriteTimeFromFileOrDirectory(FilePath);
-			Definition.BlockSize = ONE_MIB;
-			Definition.NextFileOffset = uint.MaxValue;
-			Definition.NextDirectoryOffset = uint.MaxValue;
-
-			FileInfo Info = new(FilePath);
-			Definition.DecompressedFileSize = (uint)Info.Length;
-			Definition.CompressedFileSize = 0;
-
-			return Entry;
-		}
-
-		private static BBADataEntry AddDirectoryData(string BasePath, string FullPath)
-		{
-			BBADataEntry Entry = new();
-			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
-			string Name = Utility.SanitizePath(BasePath, FullPath);
-
-			Entry.FileName = Name;
-			Definition.FileNameLength = (uint)Name.Length;
-			Definition.FileNameOffset = (uint)Name.LastIndexOf('\\') + 1;
-			Definition.FileType = (uint)BBAArchiveDataEntryType.Directory;
-			Definition.DecompressedFileSize = 0;
-			Definition.DecompressedCRC32 = 0;
-			Definition.CompressedFileSize = 0;
-			Definition.CompressedCRC32 = 0;
-			Definition.FileOffset = 0;
-			Definition.BlockSize = 0;
-			Definition.TimeStamp = Utility.GetLastWriteTimeFromFileOrDirectory(FullPath);;
-
-			return Entry;
-		}
 	}
 }

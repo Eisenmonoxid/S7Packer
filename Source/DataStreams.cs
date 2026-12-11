@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Microsoft.Win32.SafeHandles;
 
 namespace S7Packer.Source
 {
@@ -256,4 +257,121 @@ namespace S7Packer.Source
             }
         }
     }   
+    
+    public sealed class ArchiveRangeStream(SafeFileHandle Handle, long Start, long Length) : Stream
+    {
+        private readonly SafeFileHandle _Handle = Handle;
+        private readonly long _Start = Start;
+        private readonly long _Length = Length;
+        private long _Position;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => _Length;
+        public override long Position
+        {
+            get => _Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(Span<byte> Buffer)
+        {
+            int Count = (int)Math.Min(Buffer.Length, _Length - _Position);
+            if (Count <= 0)
+            {
+                return 0;
+            }
+
+            Utility.ReadArchiveData(_Handle, Buffer[..Count], _Start + _Position);
+            _Position += Count;
+            return Count;
+        }
+
+        public override int Read(byte[] Buffer, int Offset, int Count) => Read(Buffer.AsSpan(Offset, Count));
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long Offset, SeekOrigin Origin) => throw new NotSupportedException();
+        public override void SetLength(long Value) => throw new NotSupportedException();
+        public override void Write(byte[] Buffer, int Offset, int Count) => throw new NotSupportedException();
+    }
+
+    public sealed class CompressedChunkDecryptingStream(Stream Source, uint FileNameLength, bool IsProduct) : Stream
+    {
+        private readonly Stream _Source = Source;
+        private readonly byte[] _Chunk = new byte[Utility.ONE_MIB];
+        private readonly uint _FileNameLength = FileNameLength;
+        private readonly bool _IsProduct = IsProduct;
+        private int _ChunkLength;
+        private int _ChunkPosition;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(Span<byte> Buffer)
+        {
+            int TotalBytesRead = 0;
+            while (!Buffer.IsEmpty)
+            {
+                if (_ChunkPosition == _ChunkLength && !LoadNextChunk())
+                {
+                    break;
+                }
+
+                int Count = Math.Min(Buffer.Length, _ChunkLength - _ChunkPosition);
+                _Chunk.AsSpan(_ChunkPosition, Count).CopyTo(Buffer);
+                _ChunkPosition += Count;
+                TotalBytesRead += Count;
+                Buffer = Buffer[Count..];
+            }
+
+            return TotalBytesRead;
+        }
+
+        private bool LoadNextChunk()
+        {
+            _ChunkLength = 0;
+            _ChunkPosition = 0;
+            while (_ChunkLength < _Chunk.Length)
+            {
+                int BytesRead = _Source.Read(_Chunk.AsSpan(_ChunkLength));
+                if (BytesRead == 0)
+                {
+                    break;
+                }
+
+                _ChunkLength += BytesRead;
+            }
+
+            if (_ChunkLength == 0)
+            {
+                return false;
+            }
+
+            Crypt.DecryptCompressedChunk(_Chunk.AsSpan(0, _ChunkLength), _FileNameLength, _IsProduct);
+            return true;
+        }
+
+        public override int Read(byte[] Buffer, int Offset, int Count) => Read(Buffer.AsSpan(Offset, Count));
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long Offset, SeekOrigin Origin) => throw new NotSupportedException();
+        public override void SetLength(long Value) => throw new NotSupportedException();
+        public override void Write(byte[] Buffer, int Offset, int Count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool Disposing)
+        {
+            if (Disposing)
+            {
+                _Source.Dispose();
+            }
+
+            base.Dispose(Disposing);
+        }
+    }
 }

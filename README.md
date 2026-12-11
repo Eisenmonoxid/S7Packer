@@ -15,6 +15,13 @@ C:\Settlers\S7Packer.exe C:\Settlers\Maps_Extracted\ C:\Settlers\Maps.bba -- Pac
 - To use the demo, pass the command line argument `--demo` to the S7Packer.
 - Per default, the application will use `CompressionLevel.SmallestSize` when compressing files. This can take quite a long time on larger archives, so it's possible
 to control the setting by using the command line argument `--CompressionLevel:<Level>` where you replace `<Level>` with the corresponding number value for the [CompressionLevel](https://learn.microsoft.com/en-us/dotnet/api/system.io.compression.compressionlevel?view=net-11.0).
+- Packing and extraction process files concurrently by default. Pass `--no-parallel` to disable concurrent file processing and the parallel GZip-chunk/TEA-block transforms.
+- To compare sequential and concurrent packing or extraction, pass `--benchmark` with a folder or `.bba` path respectively. It performs one warm-up per mode, alternates the measured run order, and reports average times and speed-up. Use `--benchmark-iterations:<Count>` to change the number of measured runs (default: `3`). For example:
+  ```
+  S7Packer.exe C:\Settlers\Maps_Extracted --benchmark --benchmark-iterations:5
+  S7Packer.exe C:\Settlers\Maps.bba --benchmark --benchmark-iterations:5
+  ```
+  The benchmark discards output data, so it measures packing/extraction work without archive-output or extracted-file I/O.
 
 ## Features
 - Extracts all data from Settlers 7 .bba archive files from both the demo and the final release of the game.
