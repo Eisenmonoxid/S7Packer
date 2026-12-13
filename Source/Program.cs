@@ -22,15 +22,14 @@ namespace S7Packer.Source
             Console.WriteLine("[INFO] Currently running on " + RuntimeInformation.OSDescription.ToString() + " with runtime: " + RuntimeInformation.FrameworkDescription);
 
             bool Result = false;
-
-            bool ProductOrDemo = args.Any(Element => Element.Contains("--demo"));
+            bool ProductOrDemo = args.Contains("--demo");
             bool UseConcurrentProcessing = !args.Contains("--no-parallel");
 
             string Folder = args.FirstOrDefault(Element => !Element.EndsWith(".bba") && Directory.Exists(Element));
             string Filepath = args.FirstOrDefault(Element => Element.EndsWith(".bba"));
             string Level = args.FirstOrDefault(Element => Element.StartsWith("--CompressionLevel:"));
-            CompressionLevel? ConvertedLevel = null;
 
+            CompressionLevel? ConvertedLevel = null;
             if (Level != default)
             {
                 try
@@ -39,9 +38,16 @@ namespace S7Packer.Source
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine("[ERROR] Could not parse CompressionLevel! Using: " + ConvertedLevel.ToString() + ". Message: " + ex.ToString());
+                    Console.WriteLine("[ERROR] Could not parse CompressionLevel: " + Level.ToString() + ". Message: " + ex.ToString());
                 }
             }
+
+            string Output = "[INFO] Demo: " + ProductOrDemo.ToString() + " - Concurrency: " + UseConcurrentProcessing.ToString();
+            if (ConvertedLevel != null)
+            {
+                Output += " - CompressionLevel: " + ConvertedLevel.ToString();
+            }
+            Console.WriteLine(Output);
 
 			if (Folder == default)
             {

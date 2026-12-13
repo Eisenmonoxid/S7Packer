@@ -7,7 +7,8 @@ using System.Threading.Tasks;
 
 namespace S7Packer.Source
 {
-	internal class DataEntryCreator(uint GlobalDelta, int GlobalLoopCount, bool IsProductVersion, CompressionLevel GlobalLevel = CompressionLevel.SmallestSize)
+	internal class DataEntryCreator(uint GlobalDelta, int GlobalLoopCount, bool IsProductVersion, 
+		CompressionLevel GlobalLevel = CompressionLevel.SmallestSize, bool USE_CONCURRENT_PROCESSING = true)
 	{
         private static List<string> GetFiles(string Input)
 		{
@@ -23,7 +24,7 @@ namespace S7Packer.Source
 			return Files;
 		}
 
-        internal (List<BBADataEntry> Entries, ChunkedDataStream Data) GatherFileDataEntries(string InputFolderPath, bool USE_CONCURRENT_PROCESSING)
+        internal (List<BBADataEntry> Entries, ChunkedDataStream Data) GatherFileDataEntries(string InputFolderPath)
         {
             ChunkedDataStream TemporaryFileData = new();
 
@@ -45,9 +46,8 @@ namespace S7Packer.Source
 						string Element = ElementsToPack[BatchStart + Index];
 						if (File.Exists(Element))
 						{
-							MemoryStream FileData = new();
+							(MemoryStream FileData, BBADataEntry Entry) = CreateDataEntry(InputFolderPath, Element);
 							ProcessedData[Index] = FileData;
-							BBADataEntry Entry = CreateDataEntry(InputFolderPath, Element, FileData);
 							if (Entry == null)
 							{
 								return;
@@ -106,7 +106,7 @@ namespace S7Packer.Source
 			return (PackedFiles, TemporaryFileData);
         }
         
-        private BBAArchiveDataEntryType GetOriginalFileTypeByName(string FileName)
+        private static BBAArchiveDataEntryType GetOriginalFileTypeByName(string FileName)
 		{
 			if (string.IsNullOrEmpty(FileName))
 			{
@@ -128,15 +128,17 @@ namespace S7Packer.Source
 			return BBAArchiveDataEntryType.Compressed;
 		}
 
-		private BBADataEntry AddRawFileData(string BasePath, string FullPath, MemoryStream TemporaryFileData)
+		private static (MemoryStream, BBADataEntry) AddRawFileData(string BasePath, string FullPath)
 		{
 			BBADataEntry Entry = SetupBasicDataEntry(BasePath, FullPath, BBAArchiveDataEntryType.None);
 			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
 
+			MemoryStream TemporaryFileData = new((int)Definition.DecompressedFileSize);
 			using FileStream Input = Utility.OpenInputFile(FullPath);
 			if (Input == null)
 			{
-				return null;
+				TemporaryFileData.Dispose();
+				return (null, null);
 			}
 
             Crc32 CRC = new();
@@ -159,18 +161,20 @@ namespace S7Packer.Source
 			Definition.DecompressedCRC32 = CRC32;
 			Definition.CompressedCRC32 = CRC32;
 
-            return Entry;
+            return (TemporaryFileData, Entry);
         }
 
-		private BBADataEntry AddGZIPCompressedData(string BasePath, string FullPath, MemoryStream TemporaryFileData)
+		private (MemoryStream, BBADataEntry) AddGZIPCompressedData(string BasePath, string FullPath)
 		{
 			BBADataEntry Entry = SetupBasicDataEntry(BasePath, FullPath, BBAArchiveDataEntryType.Compressed);
 			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
 
+			MemoryStream TemporaryFileData = new((int)Definition.DecompressedFileSize);
 			using FileStream Input = Utility.OpenInputFile(FullPath);
 			if (Input == null)
 			{
-				return null;
+				TemporaryFileData.Dispose();
+				return (null, null);
 			}
 
 			Crc32 DecompressedCRC = new();
@@ -186,6 +190,7 @@ namespace S7Packer.Source
 				TemporaryFileData.Write(Utility.EMPTY_GZIP_STREAM);
 			}
 
+			TemporaryFileData.SetLength(TemporaryFileData.Position);
 			Span<byte> CompressedData = TemporaryFileData.GetBuffer().AsSpan(0, (int)TemporaryFileData.Length);
 			for (int Offset = 0; Offset < CompressedData.Length; Offset += Utility.ONE_MIB)
 			{
@@ -198,18 +203,20 @@ namespace S7Packer.Source
 			Definition.DecompressedCRC32 = DecompressedCRC.GetCurrentHashAsUInt32();
 			Definition.CompressedCRC32 = CompressedCRC.GetCurrentHashAsUInt32();
 
-			return Entry;
+			return (TemporaryFileData, Entry);
 		}
 
-		private BBADataEntry AddTEAEncryptedData(string BasePath, string FullPath, MemoryStream TemporaryFileData)
+		private (MemoryStream, BBADataEntry) AddTEAEncryptedData(string BasePath, string FullPath)
 		{
 			BBADataEntry Entry = SetupBasicDataEntry(BasePath, FullPath, BBAArchiveDataEntryType.TEA);
 			ref BBADataEntryDefinition Definition = ref Entry.GetDefinition();
 
+			MemoryStream TemporaryFileData = new((int)Definition.DecompressedFileSize);
 			using FileStream Input = Utility.OpenInputFile(FullPath);
 			if (Input == null)
 			{
-				return null;
+				TemporaryFileData.Dispose();
+				return (null, null);
 			}
 
 			uint Delta = GlobalDelta;
@@ -234,7 +241,7 @@ namespace S7Packer.Source
 					Buffer.AsSpan(0, BytesRead).CopyTo(EncryptedBlock);
 				}
 
-				Crypt.HandleTEAFile(EncryptedBlock, Definition.FileNameLength, Utility.ONE_MIB, Delta, LoopCount, true, false);
+				Crypt.HandleTEAFile(EncryptedBlock, Definition.FileNameLength, Utility.ONE_MIB, Delta, LoopCount, true, USE_CONCURRENT_PROCESSING);
 				CompressedCRC.Append(EncryptedBlock);
 				TemporaryFileData.Write(EncryptedBlock);
 				Definition.CompressedFileSize += (uint)EncryptedBlock.Length;
@@ -249,22 +256,22 @@ namespace S7Packer.Source
 			Definition.DecompressedCRC32 = DecompressedCRC.GetCurrentHashAsUInt32();
 			Definition.CompressedCRC32 = CompressedCRC.GetCurrentHashAsUInt32();
 
-			return Entry;
+			return (TemporaryFileData, Entry);
 		}
 
-        private BBADataEntry CreateDataEntry(string BasePath, string FilePath, MemoryStream TemporaryDataStream)
+        private (MemoryStream, BBADataEntry) CreateDataEntry(string BasePath, string FilePath)
 		{
 			BBAArchiveDataEntryType OriginalType = GetOriginalFileTypeByName(Utility.SanitizePath(BasePath, FilePath));
 			if (OriginalType == BBAArchiveDataEntryType.Compressed)
 			{
-				return AddGZIPCompressedData(BasePath, FilePath, TemporaryDataStream);
+				return AddGZIPCompressedData(BasePath, FilePath);
 			}
 			if (OriginalType == BBAArchiveDataEntryType.TEA)
 			{
-				return AddTEAEncryptedData(BasePath, FilePath, TemporaryDataStream);
+				return AddTEAEncryptedData(BasePath, FilePath);
 			}
 
-			return AddRawFileData(BasePath, FilePath, TemporaryDataStream);
+			return AddRawFileData(BasePath, FilePath);
 		}
 
         private static BBADataEntry SetupBasicDataEntry(string BasePath, string FilePath, BBAArchiveDataEntryType FileType)
