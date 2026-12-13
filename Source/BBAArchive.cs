@@ -123,7 +123,7 @@ namespace S7Packer.Source
 				Result &= ExtractionResult;
 			}
 
-			Console.WriteLine("\n[INFO] All files extracted to: " + ArchiveOutputDirectoryPath + "\n[INFO]Amount of File Errors: " + ErrorCount.ToString());
+			Console.WriteLine("\n[INFO] All files extracted to: " + ArchiveOutputDirectoryPath + "\n[INFO] Amount of File Errors: " + ErrorCount.ToString());
 			return Result;
 		}
 
